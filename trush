@@ -1,0 +1,643 @@
+#!/usr/bin/env bash
+# trush — Trump bash
+#
+# A bash wrapper / novelty shell: commands execute for real, but a recognisable
+# failure gets a Trump-style commentary. Requires Bash 5.0+.
+
+if (( BASH_VERSINFO[0] < 5 )); then
+  printf 'trush: Bash 5.0 or newer is required\n' >&2
+  exit 1
+fi
+
+__trush_version='1.0.0'
+__trush_engine=$0
+
+# Keep the user's formatting locale, but force shell diagnostics to English so
+# that the on-screen error lines and the roast rules are deterministic.
+if [[ -n ${LC_ALL-} ]]; then
+  __trush_saved_lc_all=$LC_ALL
+  for __trush_cat in LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_PAPER \
+    LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION; do
+    export "$__trush_cat=$__trush_saved_lc_all"
+  done
+  unset LC_ALL __trush_saved_lc_all __trush_cat
+fi
+export LC_MESSAGES=C
+unset LANGUAGE
+
+# A distro-supplied command_not_found_handle would replace bash's native
+# "command not found" message (and possibly translate it). We want the classic
+# diagnostic, so remove any inherited handler.
+unset -f command_not_found_handle 2>/dev/null || true
+
+# Make aliases behave like they do in an interactive shell.
+shopt -s expand_aliases
+
+__trush_usage() {
+  cat <<'EOF'
+trush — Trump bash
+
+Usage:
+  trush                                     Start the interactive Trump shell
+  trush -c COMMAND [NAME [ARG...]]          Run a command string (bash -c style)
+                                            (NAME becomes $0, the rest $1...)
+  trush [--] COMMAND [ARG...]               Run a command with arguments
+  trush -h | --help                         Show this help
+  trush -V | --version                      Show the version
+
+The command is executed by bash. Standard output is passed through untouched.
+Recognisable disasters are reported on standard error with a commentary.
+
+Interactive mode starts when no command is given and stdin is a terminal.
+When stdin is a pipe and no command is given, trush runs each input line as a
+command (no prompts). Use -c for pipelines, redirections and multi-line code.
+
+Environment:
+  TRUSH_HISTORY   History file for interactive mode (default: ~/.trush_history)
+  NO_COLOR        Disable ANSI colour in the interactive banner
+
+Exit status:
+  The exit status of the last executed command (0 for empty input).
+EOF
+}
+
+__trush_build_command_line() {
+  local out='' arg first=1
+  for arg in "$@"; do
+    if (( first )); then
+      printf -v out '%q' "$arg"
+      first=0
+    else
+      printf -v out '%s %q' "$out" "$arg"
+    fi
+  done
+  __trush_line=$out
+}
+
+__trush_basename() {
+  local p=${1-}
+  while [[ $p == */ && $p != / ]]; do
+    p=${p%/}
+  done
+  [[ $p == / ]] && { printf '/'; return 0; }
+  printf '%s' "${p##*/}"
+}
+
+# Set __trush_norm_line from a raw stderr line. Normalise bash's line-numbered
+# run-time diagnostics so the result matches what an interactive shell prints.
+__trush_normalize_line() {
+  local line=$1 rest
+  local re_c='^bash: -c: line [0-9]+: (.*)$'
+  local re_eval='^bash: eval: line [0-9]+: (.*)$'
+  local re_line='^bash: line [0-9]+: (.*)$'
+  local re_engine_eval='^eval: line [0-9]+: (.*)$'
+  local re_engine_line='^line [0-9]+: (.*)$'
+
+  if [[ $line == "$__trush_engine: "* ]]; then
+    rest=${line#"$__trush_engine: "}
+    if [[ $rest =~ $re_engine_eval ]]; then
+      line="bash: ${BASH_REMATCH[1]}"
+    elif [[ $rest =~ $re_engine_line ]]; then
+      line="bash: ${BASH_REMATCH[1]}"
+    fi
+  elif [[ $line =~ $re_c ]]; then
+    line="bash: ${BASH_REMATCH[1]}"
+  elif [[ $line =~ $re_eval ]]; then
+    line="bash: ${BASH_REMATCH[1]}"
+  elif [[ $line =~ $re_line ]]; then
+    line="bash: ${BASH_REMATCH[1]}"
+  fi
+  __trush_norm_line=$line
+}
+
+__trush_has_background() {
+  # Scan like a tiny lexer so quoted/escaped ampersands and comments do not
+  # look like background jobs. This is intentionally conservative: a false
+  # positive only means the line passes through without a roast.
+  local s=$1 n=${#1} i ch prev next quote=''
+  for (( i = 0; i < n; i++ )); do
+    ch=${s:i:1}
+    if [[ -n $quote ]]; then
+      if [[ $quote == "'" ]]; then
+        [[ $ch == "'" ]] && quote=''
+      else
+        if [[ $ch == '\' ]]; then
+          (( i++ ))
+          continue
+        fi
+        [[ $ch == '"' ]] && quote=''
+      fi
+      continue
+    fi
+
+    case $ch in
+      '\')
+        (( i++ ))
+        ;;
+      "'"|'"')
+        quote=$ch
+        ;;
+      '#')
+        prev=${s:i-1:1}
+        if (( i == 0 )) || [[ $prev == [[:space:]] || $prev == ';' || $prev == '|' || $prev == '&' || $prev == '(' ]]; then
+          return 1
+        fi
+        ;;
+      '&')
+        prev=${s:i-1:1}
+        next=${s:i+1:1}
+        [[ $prev == '&' || $prev == '>' || $prev == '<' || $prev == '|' || $prev == ';' ]] && continue
+        [[ $next == '&' || $next == '>' ]] && continue
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+__trush_maybe_df() {
+  # A conservative "this line starts with df" test. It decides whether stdout
+  # should be captured so that a 100% filesystem can be detected.
+  local re='(^|[;&|(])[[:space:]]*(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|sudo|command|env)[[:space:]]+)*df([[:space:]]|$|[|;&<>])'
+  [[ $1 =~ $re ]]
+}
+
+__trush_file_is_full() {
+  local file=$1 line
+  local re='(^|[[:space:]])100%([[:space:]]|$)'
+  [[ -f $file ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ $re ]] && return 0
+  done < "$file"
+  return 1
+}
+
+__trush_closest_command() {
+  local name=$1
+  local known='ls cat cd echo pwd cp mv rm mkdir rmdir touch grep find sed awk sort uniq \
+head tail wc cut tr chmod chown chgrp tar gzip gunzip zip unzip curl wget git make gcc g++ \
+python python3 node npm bash sh zsh ssh scp rsync df du free ps top kill man less more vim \
+nano date sleep which'
+  local cand best='ls' bestd=999
+  local la=${#name} lb i j cost x y z m d
+  local -a prev cur
+
+  for cand in $known; do
+    lb=${#cand}
+    d=$(( la > lb ? la - lb : lb - la ))
+    (( d >= bestd )) && continue
+    prev=()
+    for (( j = 0; j <= lb; j++ )); do prev[j]=$j; done
+    for (( i = 1; i <= la; i++ )); do
+      cur[0]=$i
+      for (( j = 1; j <= lb; j++ )); do
+        if [[ ${name:i-1:1} == "${cand:j-1:1}" ]]; then cost=0; else cost=1; fi
+        x=$(( prev[j] + 1 ))
+        y=$(( cur[j-1] + 1 ))
+        z=$(( prev[j-1] + cost ))
+        m=$x
+        (( y < m )) && m=$y
+        (( z < m )) && m=$z
+        cur[j]=$m
+      done
+      prev=("${cur[@]}")
+    done
+    d=${prev[lb]}
+    if (( d < bestd )); then
+      bestd=$d
+      best=$cand
+    fi
+    (( bestd == 0 )) && break
+  done
+  printf '%s\n' "$best"
+}
+
+# ---- the roasts -----------------------------------------------------------
+
+__trush_roast_not_found() {
+  local name=$1 great
+  great=$(__trush_closest_command "$name")
+  printf '\nWho is %s? Nobody knows %s. Very sad.\n' "$name" "$name" >&2
+  printf 'We have the best commands—tremendous commands—%s is a great command.\n' "$great" >&2
+  printf 'But %s? Never heard of it. Fake command. Believe me.\n' "$name" >&2
+}
+
+__trush_roast_perm_exec() {
+  printf '\nPermission denied? Total disaster. Very unfair.\nThe fake news shell says no. We have the best permissions,\ntremendous permissions, but this one is very dishonest.\nWe’re going to chmod +x, and we’re going to win.\n' >&2
+}
+
+__trush_roast_perm_read() {
+  printf '\nNobody has ever seen permissions like this. Sad!\nThey don’t want you to see it. Very dishonest.\nBut we’re going to fix it, and it’s going to be beautiful.\n' >&2
+}
+
+__trush_roast_cd_missing() {
+  local name
+  name=$(__trush_basename "${1-}")
+  [[ -z $name || $name == / ]] && name='that directory'
+  printf '\nNo such directory. A disaster.\nNobody knows %s. We have the best directories,\ntremendous directories, but this one doesn’t exist.\nWe’re going to make this directory great again.\n' "$name" >&2
+}
+
+__trush_roast_missing_file() {
+  local name
+  name=$(__trush_basename "${1-}")
+  [[ -z $name || $name == / ]] && name='that file'
+  printf '\nNo such file. A disaster.\nNobody knows %s. We have the best files—tremendous files—\nbut this one doesn’t exist. Very dishonest.\nWe’re going to make this file great again.\n' "$name" >&2
+}
+
+__trush_roast_quote() {
+  printf '\nUnclosed quote. Total disaster.\nVery dishonest quote. Nobody closes quotes like this.\nWe will close it, folks, and we’ll win so much\nyou’ll get tired of winning.\n' >&2
+}
+
+__trush_roast_syntax() {
+  printf '\nSyntax error. Total disaster.\nVery dishonest grammar. Nobody writes shell like this.\nWe’re going to fix the syntax, folks, and it’s going to be beautiful.\n' >&2
+}
+
+__trush_roast_disk() {
+  printf '\nDisk full. A disaster. The fake news media says storage.\nWe’re going to build a bigger disk—tremendous disk—\nand make the files pay for it.\n' >&2
+}
+
+__trush_roast_generic() {
+  printf '\nExit code %s. Total disaster. Very unfair.\nWe have the best commands—tremendous commands—but this one is very dishonest.\nWe’re going to fix it, and it’s going to be beautiful.\n' "${1-}" >&2
+}
+
+# Print the captured stderr in a tidy, interactive-shell-looking form. If the
+# command failed (or a disk is full), add the appropriate commentary.
+__trush_report() {
+  local rc=$1 raw_err=$2 capture_stdout=$3 out_file=${4-}
+  local line t q marker
+  local has_not_found=0 not_found_name=''
+  local has_perm=0 has_no_space=0
+  local has_syntax=0 has_quote_syntax=0
+  local cd_path='' has_missing=0 missing_path=''
+  local skip_syntax_companion=0
+  local -a display=()
+
+  if [[ -f $raw_err ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      __trush_normalize_line "$line"
+      line=$__trush_norm_line
+
+      if (( skip_syntax_companion )); then
+        skip_syntax_companion=0
+        if [[ $line == *"syntax error: unexpected end of file"* ]]; then
+          continue
+        fi
+      fi
+
+      display+=("$line")
+
+      if [[ $line == *": command not found" ]]; then
+        if (( ! has_not_found )); then
+          t=${line%: command not found}
+          not_found_name=${t##*: }
+          has_not_found=1
+        fi
+      fi
+      if [[ $line == *"Permission denied"* ]]; then
+        has_perm=1
+      fi
+      if [[ $line == *"No space left on device"* ]]; then
+        has_no_space=1
+      fi
+      if [[ $line == *"unexpected EOF while looking for matching"* ]]; then
+        has_syntax=1
+        marker='matching `'
+        q=${line#*"$marker"}
+        q=${q%\'}
+        q=${q:0:1}
+        if [[ $q == '"' || $q == "'" || $q == '`' ]]; then
+          has_quote_syntax=1
+        fi
+        skip_syntax_companion=1
+      elif [[ $line == *"syntax error"* ]]; then
+        has_syntax=1
+      fi
+      if [[ $line == *": No such file or directory" ]]; then
+        t=${line%: No such file or directory}
+        if [[ $line == *"cd: "* ]]; then
+          cd_path=${t#*cd: }
+        elif (( ! has_missing )); then
+          missing_path=${t##*: }
+          missing_path=${missing_path#\'}
+          missing_path=${missing_path%\'}
+          has_missing=1
+        fi
+      fi
+    done < "$raw_err"
+  fi
+
+  for line in "${display[@]}"; do
+    printf '%s\n' "$line" >&2
+  done
+
+  # A command killed by a signal (notably Ctrl-C) is not a failed command; do
+  # not rub salt in the wound.
+  (( rc > 128 )) && return 0
+
+  if (( has_quote_syntax )); then
+    __trush_roast_quote
+  elif (( has_syntax )); then
+    __trush_roast_syntax
+  elif (( has_not_found )); then
+    __trush_roast_not_found "$not_found_name"
+  elif (( has_no_space )); then
+    __trush_roast_disk
+  elif (( has_perm )); then
+    if (( rc == 126 )); then
+      __trush_roast_perm_exec
+    else
+      __trush_roast_perm_read
+    fi
+  elif [[ -n $cd_path ]]; then
+    __trush_roast_cd_missing "$cd_path"
+  elif (( has_missing )); then
+    __trush_roast_missing_file "$missing_path"
+  elif (( capture_stdout )) && __trush_file_is_full "$out_file"; then
+    __trush_roast_disk
+  elif (( rc != 0 )); then
+    __trush_roast_generic "$rc"
+  fi
+  return 0
+}
+
+# ---- lifecycle ------------------------------------------------------------
+
+__trush_interactive=0
+__trush_history_file=''
+__trush_history_dirty=0
+__trush_tmpdir=''
+__trush_cat=''
+__trush_rm=''
+__trush_stty=''
+
+__trush_cleanup() {
+  # If the command that ended the shell was `exit` run under an eval whose
+  # stderr was redirected, restore the real stderr for the farewell.
+  if [[ -n ${__trush_stderr_fd-} ]]; then
+    exec 2>&"$__trush_stderr_fd"
+  fi
+  if [[ -n $__trush_history_file && $__trush_history_dirty == 1 ]]; then
+    history -w "$__trush_history_file" 2>/dev/null || true
+  fi
+  if [[ -n $__trush_tmpdir ]]; then
+    local rm_cmd=${__trush_rm:-rm}
+    "$rm_cmd" -rf -- "$__trush_tmpdir" 2>/dev/null || true
+  fi
+  if (( __trush_interactive )); then
+    printf 'So long, folks. We’ll be back—tremendously.\n' >&2
+  fi
+}
+
+__trush_on_sigint() {
+  printf '\n' >&2
+}
+
+# Make the previous user command's status visible as $? to the next command.
+# Internal bookkeeping must not leak into the shell's $?.
+__trush_restore_status() {
+  return "${1:-0}"
+}
+
+# Read one line for the interactive shell. Readline runs in a child so that
+# Ctrl-C has the usual effect (clear the current line, kill the reader) without
+# killing trush itself; the parent shell simply starts a fresh reader.
+__trush_read_interactive_line() {
+  local tty_state=''
+  : > "$__trush_linefile"
+  if [[ -n ${__trush_stty-} ]]; then
+    tty_state=$("$__trush_stty" -g 2>/dev/null || true)
+  fi
+  (
+    local line rc
+    trap 'exit 130' INT
+    IFS= read -r -e -p "$__trush_prompt" line
+    rc=$?
+    if (( rc == 0 )); then
+      printf '%s' "$line" > "$__trush_linefile"
+      exit 0
+    fi
+    if (( rc > 128 )); then
+      exit 130
+    fi
+    exit 1
+  )
+  local rc=$?
+  if (( rc > 128 )) && [[ -n $tty_state && -n ${__trush_stty-} ]]; then
+    # An interrupted readline reader can leave the terminal in its raw mode.
+    "$__trush_stty" "$tty_state" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+
+# ---- argument parsing ------------------------------------------------------
+
+__trush_mode=''
+__trush_line=''
+
+if (( $# == 0 )); then
+  if [[ -t 0 ]]; then __trush_mode=interactive; else __trush_mode=batch; fi
+else
+  case $1 in
+    -h|--help)
+      __trush_usage
+      exit 0
+      ;;
+    -V|--version)
+      printf 'trush %s\n' "$__trush_version"
+      exit 0
+      ;;
+    -c)
+      if (( $# < 2 )); then
+        printf 'trush: -c: option requires an argument\n' >&2
+        printf "Try 'trush --help' for more information.\n" >&2
+        exit 2
+      fi
+      __trush_line=$2
+      shift 2
+      if (( $# > 0 )); then
+        BASH_ARGV0=$1
+        shift
+      else
+        BASH_ARGV0=bash
+      fi
+      __trush_mode=oneshot
+      ;;
+    --)
+      shift
+      if (( $# == 0 )); then
+        if [[ -t 0 ]]; then __trush_mode=interactive; else __trush_mode=batch; fi
+      else
+        __trush_build_command_line "$@"
+        set --
+        __trush_mode=oneshot
+      fi
+      ;;
+    -?*)
+      printf "trush: unrecognized option '%s'\n" "$1" >&2
+      printf "Try 'trush --help' for more information.\n" >&2
+      exit 2
+      ;;
+    *)
+      __trush_build_command_line "$@"
+      set --
+      __trush_mode=oneshot
+      ;;
+  esac
+fi
+
+# ---- one-time setup --------------------------------------------------------
+
+readonly __trush_version __trush_engine __trush_mode
+__trush_tmpbase=${TMPDIR:-/tmp}
+__trush_tmpbase=${__trush_tmpbase%/}
+[[ -z $__trush_tmpbase ]] && __trush_tmpbase=/
+__trush_mktemp=$(command -v mktemp 2>/dev/null || true)
+if [[ -z $__trush_mktemp ]]; then
+  printf 'trush: mktemp not found\n' >&2
+  exit 1
+fi
+if ! __trush_tmpdir=$("$__trush_mktemp" -d "${__trush_tmpbase}/trush.XXXXXXXXXX"); then
+  printf 'trush: could not create a temporary directory\n' >&2
+  exit 1
+fi
+readonly __trush_tmpdir
+readonly __trush_errlog="$__trush_tmpdir/stderr"
+readonly __trush_outlog="$__trush_tmpdir/stdout"
+readonly __trush_linefile="$__trush_tmpdir/line"
+__trush_cat=$(command -v cat 2>/dev/null || true)
+__trush_rm=$(command -v rm 2>/dev/null || true)
+__trush_stty=$(command -v stty 2>/dev/null || true)
+readonly __trush_cat __trush_rm __trush_stty
+readonly __trush_prompt='trush> '
+
+trap '__trush_cleanup' EXIT
+
+__trush_color=0
+if [[ -t 2 && -z ${NO_COLOR-} && ${TERM-} != dumb ]]; then
+  __trush_color=1
+fi
+
+__trush_read_rc=0
+__trush_rc=0
+__trush_last_status=0
+__trush_capture_stdout=0
+
+if [[ $__trush_mode == interactive ]]; then
+  __trush_interactive=1
+  readonly __trush_interactive
+  exec {__trush_stderr_fd}>&2
+  readonly __trush_stderr_fd
+
+  if [[ -n ${TRUSH_HISTORY-} ]]; then
+    __trush_history_file=$TRUSH_HISTORY
+  elif [[ -n ${HOME-} ]]; then
+    __trush_history_file=$HOME/.trush_history
+  fi
+  readonly __trush_history_file
+  if [[ -n $__trush_history_file ]]; then
+    HISTFILE=$__trush_history_file
+    history -r "$__trush_history_file" 2>/dev/null || true
+  fi
+
+  if (( __trush_color )); then
+    printf '\033[1;31mTRUSH\033[0m %s — the best shell. Tremendous errors. Believe me.\n' "$__trush_version" >&2
+    printf '\033[2mType a command, or `exit` / Ctrl-D to leave.\033[0m\n' >&2
+  else
+    printf 'TRUSH %s — the best shell. Tremendous errors. Believe me.\n' "$__trush_version" >&2
+    printf 'Type a command, or `exit` / Ctrl-D to leave.\n' >&2
+  fi
+
+  trap '__trush_on_sigint' INT
+else
+  readonly __trush_interactive
+  readonly __trush_history_file
+fi
+
+# ---- main loop -------------------------------------------------------------
+#
+# The eval deliberately happens at top level so that variable assignments,
+# functions, aliases and cd all behave like they do in a real shell.
+
+while :; do
+  case $__trush_mode in
+    oneshot)
+      ;;
+    interactive)
+      __trush_read_interactive_line
+      __trush_read_rc=$?
+      if (( __trush_read_rc != 0 )); then
+        if (( __trush_read_rc > 128 )); then
+          continue
+        fi
+        break
+      fi
+      # The child wrote the edited line without a trailing newline; read all of
+      # it, preserving embedded newlines and trailing whitespace.
+      IFS= read -r -d '' __trush_line < "$__trush_linefile" || true
+      if [[ $__trush_line == *[![:space:]]* ]]; then
+        history -s -- "$__trush_line"
+        __trush_history_dirty=1
+      fi
+      ;;
+    batch)
+      IFS= read -r __trush_line
+      __trush_read_rc=$?
+      if (( __trush_read_rc != 0 )); then
+        if (( __trush_read_rc > 128 )); then
+          continue
+        fi
+        break
+      fi
+      ;;
+  esac
+
+  # Empty lines and comment-only lines do nothing (but an empty -c command
+  # still counts as success).
+  if [[ $__trush_line =~ ^[[:space:]]*(#.*)?$ ]]; then
+    if [[ $__trush_mode == oneshot ]]; then
+      exit 0
+    fi
+    continue
+  fi
+
+  __trush_capture_stdout=0
+  if __trush_maybe_df "$__trush_line"; then
+    __trush_capture_stdout=1
+  fi
+
+  if __trush_has_background "$__trush_line"; then
+    # Background commands share our descriptors with their children. Capturing
+    # them would hide their later stderr, so these lines pass straight through.
+    __trush_restore_status "$__trush_last_status"
+    eval "$__trush_line"
+    __trush_rc=$?
+    __trush_last_status=$__trush_rc
+  else
+    if (( __trush_capture_stdout )); then
+      __trush_restore_status "$__trush_last_status"
+      eval "$__trush_line" >"$__trush_outlog" 2>"$__trush_errlog"
+      __trush_rc=$?
+    else
+      __trush_restore_status "$__trush_last_status"
+      eval "$__trush_line" 2>"$__trush_errlog"
+      __trush_rc=$?
+    fi
+
+    if (( __trush_capture_stdout )); then
+      if [[ -n $__trush_cat ]]; then
+        "$__trush_cat" -- "$__trush_outlog"
+      else
+        command cat -- "$__trush_outlog"
+      fi
+    fi
+
+    __trush_report "$__trush_rc" "$__trush_errlog" "$__trush_capture_stdout" "$__trush_outlog"
+    __trush_last_status=$__trush_rc
+  fi
+
+  if [[ $__trush_mode == oneshot ]]; then
+    exit "$__trush_last_status"
+  fi
+done
+
+exit "$__trush_last_status"
